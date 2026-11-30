@@ -154,3 +154,45 @@ test('D1 download rows: other accounts cannot overwrite, delete by ids, prune ol
   rows = await store.listDownloads(a.id, 'x');
   assert.equal(rows.length, 0);
 });
+
+test('X links: share junk and the /video/1 suffix are dropped, mirror hosts become x.com', () => {
+  const { parseUrl, xVideoIndex } = require('../server/platforms');
+  assert.equal(parseUrl('x', 'https://x.com/momsgonebad/status/2126818128923426872/video/1?a=tSoc_wDUM1xkRNdIDEU&s=46'),
+    'https://x.com/momsgonebad/status/2126818128923426872');
+  assert.equal(parseUrl('x', 'https://fxtwitter.com/some_one/status/123?s=20&t=abc'), 'https://x.com/some_one/status/123');
+  assert.equal(parseUrl('x', 'https://mobile.twitter.com/i/web/status/55/'), 'https://x.com/i/web/status/55');
+  assert.equal(parseUrl('x', 'https://twitter.com/a/status/9/video/2'), 'https://x.com/a/status/9/video/2');
+  assert.deepEqual(xVideoIndex('https://x.com/a/status/9/video/2'), { url: 'https://x.com/a/status/9', index: 2 });
+  assert.deepEqual(xVideoIndex('https://x.com/a/status/9'), { url: 'https://x.com/a/status/9', index: 1 });
+  assert.equal(parseUrl('x', 'https://example.com/a/status/9'), null);
+});
+
+test('X downloads retry through the syndication API when the first try fails', async (t) => {
+  const fsp = require('fs/promises');
+  const { download } = require('../server/downloaders');
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'xdl-'));
+  t.after(() => fsp.rm(tmp, { recursive: true, force: true }));
+  // A stand-in yt-dlp: fails like X's guest API does, unless asked for the
+  // syndication API; then "downloads" a file into the -P directory.
+  const fake = path.join(tmp, 'yt-dlp');
+  const calls = path.join(tmp, 'calls.log');
+  await fsp.writeFile(fake, `#!/bin/sh
+echo "$@" >> "${calls}"
+case "$*" in *twitter:api=syndication*) ;; *) echo "ERROR: [twitter] 1: No video could be found in this tweet" >&2; exit 1;; esac
+while [ "$1" != "-P" ]; do shift; done
+echo data > "$2/clip.mp4"
+`, { mode: 0o755 });
+  const prev = process.env.YTDLP_PATH;
+  process.env.YTDLP_PATH = fake;
+  t.after(() => { if (prev === undefined) delete process.env.YTDLP_PATH; else process.env.YTDLP_PATH = prev; });
+  const dir = path.join(tmp, 'out');
+  await fsp.mkdir(dir);
+  const file = await download('x', 'https://x.com/a/status/9/video/2', dir, 'video');
+  assert.equal(path.basename(file), 'clip.mp4');
+  const log = (await fsp.readFile(calls, 'utf8')).trim().split('\n');
+  assert.equal(log.length, 2);
+  for (const line of log) {
+    assert.match(line, /--playlist-items 2/);
+    assert.match(line, /-- https:\/\/x\.com\/a\/status\/9$/);
+  }
+});

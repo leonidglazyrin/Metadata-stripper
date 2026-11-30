@@ -14,7 +14,7 @@ const log = require('./log');
 
 const MAX_DOWNLOAD_MB = Number(process.env.MAX_DOWNLOAD_MB || 2048);
 
-const { PLATFORMS, AUDIO_FORMAT, parseUrl } = require('./platforms');
+const { PLATFORMS, AUDIO_FORMAT, parseUrl, xVideoIndex } = require('./platforms');
 
 // Hard cap on one yt-dlp run, whatever the caller does.
 const MAX_RUN_MS = Number(process.env.DOWNLOAD_MAX_MIN || 30) * 60 * 1000;
@@ -140,6 +140,36 @@ const FILE = 'MSFILE ';
  *   { type: 'processing' }                      merging / remuxing after the download
  */
 async function download(platform, url, dir, mode, onEvent = () => {}, signal) {
+  if (platform !== 'x') return downloadOnce(platform, url, dir, mode, onEvent, signal);
+  // X: ask for the post itself and pick the video with --playlist-items (a
+  // post with several videos is a playlist; with one, the option is ignored).
+  // yt-dlp's /video/<n> link path needs the full media list from X's API and
+  // fails with "Video #1 is unavailable" when guest access doesn't return it.
+  const { url: post, index } = xVideoIndex(url);
+  const extra = ['--playlist-items', String(index)];
+  try {
+    return await downloadOnce(platform, post, dir, mode, onEvent, signal, extra);
+  } catch (e) {
+    if (e.aborted || e.final) throw e;
+    // X's GraphQL API often answers logged-out requests with an empty or
+    // partial tweet. The syndication endpoint (the one embedded tweets use)
+    // usually still has the video, so try that before giving up.
+    onEvent({ type: 'line', line: `WARNING: [x] GraphQL attempt failed (${e.message}); retrying via the syndication API`, stream: 'stderr' });
+    try {
+      return await downloadOnce(platform, post, dir, mode, onEvent, signal,
+        [...extra, '--extractor-args', 'twitter:api=syndication']);
+    } catch (e2) {
+      if (e2.aborted) throw e2;
+      // Report the first error: it is the more informative one, except when
+      // the retry got further and failed for a reason of its own.
+      if (e2.final) throw e2;
+      e.detail = `${e.detail || e.message}; syndication retry: ${e2.detail || e2.message}`;
+      throw e;
+    }
+  }
+}
+
+async function downloadOnce(platform, url, dir, mode, onEvent, signal, extraArgs = []) {
   const audio = mode === 'audio';
   const args = [
     // Ignore the user's yt-dlp config: options like --download-archive or
@@ -168,6 +198,7 @@ async function download(platform, url, dir, mode, onEvent = () => {}, signal) {
     '-o', '%(uploader,channel,id).50s_%(id)s.%(ext)s',
   ];
   if (!audio) args.push('--merge-output-format', 'mp4');
+  args.push(...extraArgs);
   // No cookies or logged-in session on purpose: only public posts work.
   args.push('--', url);
 
@@ -211,12 +242,14 @@ async function download(platform, url, dir, mode, onEvent = () => {}, signal) {
     out = await runYtDlp(args, onLine, signal);
   } catch (e) {
     if (e.aborted) throw e;
-    if (e.code === 'ENOENT') throw new Error('yt-dlp is not installed on the server (brew install yt-dlp, or pip install yt-dlp)');
+    if (e.code === 'ENOENT') throw Object.assign(new Error('yt-dlp is not installed on the server (brew install yt-dlp, or pip install yt-dlp)'), { final: true });
     const lines = (e.stderr || e.message).trim().split('\n').filter((l) => l.trim() && !l.includes(PROG));
     const errLine = [...lines].reverse().find((l) => /^ERROR\b/.test(l.trim())) || lines.pop() || 'Download failed';
     const msg = e.timedOut ? `Took longer than ${log.duration(MAX_RUN_MS)}, gave up`
       : friendlyError(platform, errLine.trim().replace(/^ERROR:\s*(\[[^\]]+\]\s*)?([\w-]+:\s+)?/, ''));
     const err = new Error(msg);
+    // A retry won't help a run that hit the time cap or the size limit.
+    err.final = Boolean(e.timedOut) || /max-filesize|larger than max/i.test(e.stderr || '');
     // For the server log: what yt-dlp actually said and how it ended.
     err.detail = `${e.message}; stderr: ${stderrSummary(e.stderr) || '(empty)'}`;
     throw err;
@@ -227,7 +260,7 @@ async function download(platform, url, dir, mode, onEvent = () => {}, signal) {
   const files = (await fs.readdir(dir)).filter((n) => !n.endsWith('.part') && !n.endsWith('.ytdl'));
   if (files.length) return path.join(dir, files[0]);
   const tail = out.trim().split('\n').filter((l) => l.trim() && !l.startsWith(PROG)).pop();
-  if (/max-filesize|larger than max/i.test(out)) throw new Error(`File is larger than the ${MAX_DOWNLOAD_MB} MB limit`);
+  if (/max-filesize|larger than max/i.test(out)) throw Object.assign(new Error(`File is larger than the ${MAX_DOWNLOAD_MB} MB limit`), { final: true });
   const err = new Error(`Nothing was downloaded${tail ? ` (yt-dlp: ${tail.slice(0, 200)})` : ''}`);
   err.detail = `yt-dlp exited 0 but left no file; stdout: ${tail ? tail.slice(0, 300) : '(empty)'}`;
   throw err;
@@ -284,6 +317,9 @@ function friendlyError(platform, msg) {
   }
   if (/rate-limit/i.test(msg)) return `${PLATFORMS[platform].label} is limiting requests right now, please try again in a few minutes`;
   if (/no video could be found|no video formats/i.test(msg)) return 'This post has no video to download';
+  if (platform === 'x' && /tweet is unavailable|video #\d+ is unavailable/i.test(msg)) {
+    return 'X wouldn\'t share this post\'s video. It may be deleted, age-restricted or limited to logged-in viewers.';
+  }
   return msg;
 }
 
