@@ -69,7 +69,7 @@ Each result shows what was detected and removed.
 | Instagram | `instagram.com` (Reels, video posts) | Public posts only, private videos aren't available |
 | TikTok    | `tiktok.com`, `vm.`/`vt.` short links | |
 
-Each tool can save **video** or **audio only** (M4A). Links are checked against each platform's domains, so the API can't be used to fetch arbitrary URLs. `POST /api/tiktok` still works for older clients.
+Each tool can save **video**, **audio only** (M4A) or **images**. Images reads the post's pictures (the photos of an X post, an Instagram photo or carousel, a TikTok photo post, or a YouTube video's thumbnail), fetches them all on the server, and shows them as a grid: the user picks one, several or all, and gets one picture as itself or several as a ZIP. One Images fetch counts as one download. X photos come from X's syndication API (FxTwitter's API as a fallback), TikTok photos from the post page, Instagram and YouTube through yt-dlp. Run `migrations/0005_download_images.sql` before deploying this (the history table now accepts the `images` mode). Links are checked against each platform's domains, so the API can't be used to fetch arbitrary URLs. `POST /api/tiktok` still works for older clients.
 
 Only download content you own or have permission to use. Downloading can break a platform's terms of service, and you are responsible for how the app is used.
 
