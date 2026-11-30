@@ -38,7 +38,31 @@ function parseUrl(platform, raw) {
   try { u = new URL(String(raw || '').trim()); } catch (_) { return null; }
   if (!['http:', 'https:'].includes(u.protocol)) return null;
   if (!PLATFORMS[platform].hosts.test(u.hostname)) return null;
+  if (platform === 'x') return normalizeXUrl(u) || u.toString();
   return u.toString();
 }
 
-module.exports = { PLATFORMS, AUDIO_FORMAT, parseUrl };
+// X share links look like x.com/<user>/status/<id>/video/1?s=46&t=…, often
+// on a mirror host (fxtwitter, vxtwitter, fixupx) that yt-dlp doesn't know.
+// Rebuild them as https://x.com/<user>/status/<id>: the tracking query is
+// noise, and the /video/<n> suffix sends yt-dlp down a stricter path that
+// fails with "Video #1 is unavailable" whenever the API answer has no media
+// list. The video number is kept only when it picks a later video in a
+// multi-video post; the downloader strips it again and asks yt-dlp for that
+// item of the post instead (see xVideoIndex).
+function normalizeXUrl(u) {
+  const m = /^\/(?:(i\/web|\w{1,50})\/status|statuses)\/(\d+)(?:\/(?:video|photo)\/(\d+))?\/?$/i.exec(u.pathname);
+  if (!m) return null;
+  const [, user, id, index] = m;
+  const n = Number(index);
+  return `https://x.com/${user || 'i/web'}/status/${id}${n > 1 ? `/video/${n}` : ''}`;
+}
+
+// Split a normalized X link into the post link and which of its videos to
+// take (1 when none is given).
+function xVideoIndex(url) {
+  const m = /^(.*\/status\/\d+)\/video\/(\d+)$/.exec(url);
+  return m ? { url: m[1], index: Number(m[2]) } : { url, index: 1 };
+}
+
+module.exports = { PLATFORMS, AUDIO_FORMAT, parseUrl, normalizeXUrl, xVideoIndex };
