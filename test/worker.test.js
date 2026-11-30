@@ -279,12 +279,12 @@ test('a free account can follow its own trial download, and nothing else of the 
 
   // The container wrote the row for the job it started.
   await s.store.saveDownload(free.id, { id: rowId, platform: 'youtube', url: 'https://youtu.be/x', mode: 'video', jobId, status: 'pending' });
-  for (const p of ['', '/thumb', '/file']) assert.equal((await s.call('GET', `/api/download/jobs/${jobId}${p}`, { as: free })).status, 200);
+  for (const p of ['', '/thumb', '/file', '/image/1']) assert.equal((await s.call('GET', `/api/download/jobs/${jobId}${p}`, { as: free })).status, 200);
   assert.equal((await s.call('GET', '/api/download/history/youtube', { as: free })).status, 200);
-  assert.equal(s.reached.length, 4);
+  assert.equal(s.reached.length, 5);
   // Someone else's job id gets nothing.
   assert.equal((await s.call('GET', `/api/download/jobs/${jobId}/file`, { as: other })).status, 404);
-  assert.equal(s.reached.length, 4);
+  assert.equal(s.reached.length, 5);
 
   // Once the job is long over, history comes from D1 and the container stays asleep.
   s.db.db.prepare('UPDATE download_history SET created_at = created_at - 7200').run();
@@ -293,7 +293,7 @@ test('a free account can follow its own trial download, and nothing else of the 
   assert.equal((await s.call('GET', `/api/download/jobs/${jobId}`, { as: free })).status, 404);
   assert.equal((await s.call('DELETE', `/api/download/history/youtube/${rowId}`, { as: free })).status, 204);
   assert.deepEqual((await (await s.call('GET', '/api/download/history/youtube', { as: free })).json()).rows, []);
-  assert.equal(s.reached.length, 4);
+  assert.equal(s.reached.length, 5);
 });
 
 test('without SESSION_SECRET (or CONTAINER_SECRET) nothing is sent to the container', async () => {

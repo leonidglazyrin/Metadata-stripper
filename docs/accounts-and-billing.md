@@ -59,6 +59,7 @@ You need Node 22+ and a Cloudflare account. `wrangler` is Cloudflare's CLI; `npx
    npx wrangler d1 execute sharona --remote --file migrations/0002_download_history.sql
    npx wrangler d1 execute sharona --remote --file migrations/0003_strip_packs.sql
    npx wrangler d1 execute sharona --remote --file migrations/0004_free_trial_cap.sql
+   npx wrangler d1 execute sharona --remote --file migrations/0005_download_images.sql
    ```
 
    Running them again is harmless, as long as you run them in order: `0003` rebuilds the `accounts` view with the pack columns, so if you ever re-run `0001` on its own, run `0003` after it. When later features add `migrations/0003_….sql` and so on, run each new file the same way, in order of its name.

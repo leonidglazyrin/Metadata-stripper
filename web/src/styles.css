@@ -759,3 +759,51 @@ button, input { font: inherit; color: inherit; }
   .topbar .acct-upgrade, .topbar .acct-pro { display: none; }
   .topbar .wordmark { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 }
+
+/* ---------- Images: pick which pictures of a post to save ---------- */
+
+.picker { grid-column: 1 / -1; margin: 2px 0 2px; padding-top: 12px; border-top: 1px solid var(--line); }
+.picker-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 10px; }
+.picker-all {
+  display: inline-flex; align-items: center; gap: 8px; border: 0; background: none; padding: 4px 2px;
+  font: inherit; font-size: 13.5px; font-weight: 700; color: var(--ink); cursor: pointer;
+}
+.picker-count { font-size: 13px; color: var(--soft); font-variant-numeric: tabular-nums; }
+.picker-save {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 16px 0 13px;
+  border: 0; border-radius: 12px; background: var(--ink); color: #fff;
+  font: inherit; font-size: 13.5px; font-weight: 700; cursor: pointer; white-space: nowrap;
+}
+.picker-save:disabled { background: var(--line-strong); color: var(--soft); cursor: default; }
+.picker-grid { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; }
+.pick {
+  position: relative; display: block; width: 100%; aspect-ratio: 1; padding: 0; border: 0; border-radius: 12px;
+  overflow: hidden; background: var(--chip); cursor: pointer;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.pick img { width: 100%; height: 100%; object-fit: cover; display: block; transition: opacity 0.15s, scale 0.15s; }
+.pick:not(.on) img { opacity: 0.45; scale: 0.94; border-radius: 10px; }
+.pick.on { box-shadow: inset 0 0 0 2.5px var(--blue); }
+.pick:focus-visible { outline: 3px solid var(--blue-soft); outline-offset: 2px; }
+.tick {
+  width: 20px; height: 20px; flex: none; border-radius: 6px; background: var(--card);
+  box-shadow: inset 0 0 0 1.5px var(--line-strong); position: relative;
+}
+.tick.on, .tick.some { background: var(--blue); box-shadow: none; }
+.tick.on::after, .pick.on .tick::after {
+  content: ''; position: absolute; left: 7px; top: 3px; width: 5px; height: 10px;
+  border: solid #fff; border-width: 0 2.5px 2.5px 0; rotate: 45deg;
+}
+.tick.some::after { content: ''; position: absolute; left: 5px; right: 5px; top: 9px; height: 2.5px; border-radius: 2px; background: #fff; }
+.pick .tick { position: absolute; top: 7px; right: 7px; box-shadow: 0 1px 3px rgba(14, 26, 43, 0.25); background: rgba(255, 255, 255, 0.9); }
+.pick.on .tick { background: var(--blue); }
+.pick-n {
+  position: absolute; left: 7px; bottom: 7px; min-width: 20px; padding: 0 6px; border-radius: 999px;
+  background: rgba(14, 26, 43, 0.6); color: #fff; font-size: 11.5px; font-weight: 700; line-height: 20px; text-align: center;
+}
+@media (max-width: 560px) {
+  .picker-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .picker-save { flex: 1 1 100%; justify-content: center; height: 42px; margin-left: 0; order: 3; }
+  .segmented.format button { padding-left: 8px; padding-right: 8px; gap: 5px; }
+  .segmented.format button small { display: none; }
+}

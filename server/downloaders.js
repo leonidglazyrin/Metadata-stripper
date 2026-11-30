@@ -11,6 +11,7 @@ const { createReadStream } = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const log = require('./log');
+const images = require('./images');
 
 const MAX_DOWNLOAD_MB = Number(process.env.MAX_DOWNLOAD_MB || 2048);
 
@@ -311,12 +312,91 @@ async function extractAudio(src, dir, onEvent = () => {}, signal) {
   return { file: output, copied: copy, codec: probe.codec };
 }
 
+// What yt-dlp knows about a post without downloading it: one object per
+// entry (a carousel has several). Photos have no formats, so
+// --ignore-no-formats-error keeps them in the list instead of failing.
+async function infoLines(platform, url, signal) {
+  const args = [
+    '--ignore-config', '--no-download-archive', '--simulate', '--yes-playlist',
+    '--ignore-no-formats-error', '--no-warnings',
+    '--print', `video:${INFO}%(.{id,title,description,channel,uploader,thumbnails,format_id})j`,
+    '--socket-timeout', '30', '--retries', '3',
+    ...(process.env.YTDLP_IPV6 === '1' ? [] : ['--force-ipv4']),
+    '--', url,
+  ];
+  const out = [];
+  try {
+    await runYtDlp(args, (line) => {
+      if (!line.startsWith(INFO)) return;
+      try { out.push(JSON.parse(line.slice(INFO.length))); } catch (_) { /* ignore */ }
+    }, signal);
+  } catch (e) {
+    if (e.aborted) throw e;
+    if (e.code === 'ENOENT') throw Object.assign(new Error('yt-dlp is not installed on the server (brew install yt-dlp, or pip install yt-dlp)'), { final: true });
+    // A carousel can fail on one slide after printing the others.
+    if (out.length) return out;
+    const lines = (e.stderr || e.message).trim().split('\n').filter((l) => l.trim());
+    const errLine = [...lines].reverse().find((l) => /^ERROR\b/.test(l.trim())) || lines.pop() || 'Could not read the post';
+    const err = new Error(friendlyError(platform, errLine.trim().replace(/^ERROR:\s*(\[[^\]]+\]\s*)?([\w-]+:\s+)?/, '')).replace(/ If it has pictures.*$/, ''));
+    err.detail = `${e.message}; stderr: ${stderrSummary(e.stderr) || '(empty)'}`;
+    throw err;
+  }
+  return out;
+}
+
+/**
+ * Fetch every image of a post into dir as 1.jpg, 2.png, … onEvent gets
+ * { type: 'info', title, author, count } once the post is read, then
+ * { type: 'progress', progress } as images land. Returns
+ * [{ n, file, ext, type, size, width, height }].
+ */
+async function downloadImages(platform, url, dir, onEvent = () => {}, signal, deps = {}) {
+  const post = await images.listImages(platform, url, {
+    signal,
+    infoLines: (u) => infoLines(platform, u, signal),
+    ...deps,
+  });
+  onEvent({ type: 'info', title: post.title, author: post.author, count: post.images.length });
+  const out = new Array(post.images.length);
+  let done = 0;
+  let failed = 0;
+  let lastErr = null;
+  let next = 0;
+  const worker = async () => {
+    while (next < post.images.length) {
+      const i = next++;
+      try {
+        const img = await images.fetchImage(post.images[i].candidates, { signal, fetchImpl: deps.fetchImpl });
+        const file = path.join(dir, `${i + 1}${img.ext}`);
+        await fs.writeFile(file, img.body);
+        out[i] = { file, ext: img.ext, type: img.type, size: img.body.length, width: post.images[i].width || null, height: post.images[i].height || null };
+      } catch (e) {
+        if (signal && signal.aborted) throw e;
+        failed++;
+        lastErr = e;
+      }
+      done++;
+      onEvent({ type: 'progress', progress: done / post.images.length });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, post.images.length) }, worker));
+  const got = out.filter(Boolean);
+  if (!got.length) {
+    const err = new Error(`Could not fetch the ${post.images.length === 1 ? 'image' : 'images'} of this post`);
+    err.detail = lastErr ? lastErr.message : 'no image';
+    throw err;
+  }
+  if (failed) onEvent({ type: 'line', line: `WARNING: ${failed} of ${post.images.length} images could not be fetched: ${lastErr && lastErr.message}`, stream: 'stderr' });
+  // Number them as the page shows them: 1..n of the ones we have.
+  return got.map((g, k) => ({ n: k + 1, ...g }));
+}
+
 function friendlyError(platform, msg) {
   if (/login|log in|sign in|cookies|private/i.test(msg)) {
     return `This ${PLATFORMS[platform].label} post is private or needs a login. Only public videos can be downloaded.`;
   }
   if (/rate-limit/i.test(msg)) return `${PLATFORMS[platform].label} is limiting requests right now, please try again in a few minutes`;
-  if (/no video could be found|no video formats/i.test(msg)) return 'This post has no video to download';
+  if (/no video could be found|no video formats/i.test(msg)) return 'This post has no video to download. If it has pictures, pick Images to save them.';
   if (platform === 'x' && /tweet is unavailable|video #\d+ is unavailable/i.test(msg)) {
     return 'X wouldn\'t share this post\'s video. It may be deleted, age-restricted or limited to logged-in viewers.';
   }
@@ -600,7 +680,8 @@ function createDownloadRouter(workDir, {
     }
     const from = typeof req.body.from === 'string' ? req.body.from : null;
     const rowId = typeof req.body.rowId === 'string' && UUID.test(req.body.rowId) ? req.body.rowId : null;
-    return { platform, url, mode: req.body.mode === 'audio' ? 'audio' : 'video', from, rowId };
+    const mode = ['audio', 'images'].includes(req.body.mode) ? req.body.mode : 'video';
+    return { platform, url, mode, from, rowId };
   };
 
   // Stream a downloaded file to the browser; onClose(finished) runs once it's gone.
@@ -631,6 +712,54 @@ function createDownloadRouter(workDir, {
   router.get('/platforms', (_req, res) => {
     res.json(Object.entries(PLATFORMS).map(([id, p]) => ({ id, label: p.label })));
   });
+
+  // An Images job: read the post, fetch all its pictures. The page then
+  // shows them and saves the ones the user picks (GET /jobs/:id/file?pick=).
+  const runImages = async (job) => {
+    const list = await downloadImages(job.platform, job.url, job.dir, (ev) => {
+      job.lastActivity = Date.now();
+      if (ev.type === 'info') {
+        job.title = ev.title;
+        job.author = ev.author;
+        job.name = displayName(ev.title, ev.author, job.platform);
+        record(job, { name: job.name });
+        log.note('download', `${tag(job)} resolved "${(ev.title || '?').slice(0, 80)}", ${ev.count} image${ev.count === 1 ? '' : 's'}`);
+      } else if (ev.type === 'progress') {
+        job.progress = ev.progress;
+      } else if (ev.type === 'line') {
+        log.note('download', `${tag(job)} ${ev.line.slice(0, 300)}`);
+      }
+    }, job.ctrl.signal);
+    if (!jobs.has(job.id) || job.state === 'error') { fs.rm(job.dir, { recursive: true, force: true }).catch(() => {}); return; }
+    job.images = list;
+    job.thumbOk = true;
+    job.size = list.reduce((n, i) => n + i.size, 0);
+    job.filename = list.length === 1 ? imageName(job, list[0]) : `${niceFilename(job.name, '') || `${job.platform}-images`}.zip`;
+    job.state = 'ready';
+    job.progress = 1;
+    job.endedAt = Date.now();
+    job.expiresAt = job.endedAt + READY_TTL_MS;
+    record(job, { status: 'ready' });
+    log.ok('download', `${tag(job)} ${job.url} → ${list.length} image${list.length === 1 ? '' : 's'} (${log.size(job.size)}) ready on the server in ${age(job)}, kept ${log.duration(READY_TTL_MS)}`);
+  };
+
+  // "Name.jpg" for a single picture, "Name (3).jpg" for one of several.
+  const imageName = (job, img) => {
+    const many = job.images && job.images.length > 1;
+    return niceFilename(job.name ? `${job.name}${many ? ` (${img.n})` : ''}` : null, img.ext)
+      || `${job.platform}-${img.n}${img.ext}`;
+  };
+
+  // A small preview of one picture, made once and kept with the job.
+  const imageThumb = (job, img) => {
+    if (!img.thumb) {
+      img.thumb = require('sharp')(img.file, { animated: false }).rotate()
+        .resize(360, 360, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 72 }).toBuffer()
+        .then((body) => ({ type: 'image/webp', body }));
+      img.thumb.catch(() => { img.thumb = null; });
+    }
+    return img.thumb;
+  };
 
   // Start a download on the server and return its id at once. The browser
   // polls GET /jobs/:id for progress and the thumbnail, then fetches
@@ -687,6 +816,7 @@ function createDownloadRouter(workDir, {
 
     try {
       await fs.mkdir(job.dir, { recursive: true });
+      if (r.mode === 'images') return await runImages(job);
       let file = null;
       if (reuse && await fs.access(source.file).then(() => true, () => false)) {
         job.title = source.title;
@@ -790,11 +920,25 @@ function createDownloadRouter(workDir, {
       filename: job.filename,
       size: job.size,
       expiresAt: job.expiresAt,
+      ...(job.mode === 'images' ? {
+        images: (job.images || []).map((i) => ({ n: i.n, size: i.size, width: i.width, height: i.height, ext: i.ext.slice(1), filename: imageName(job, i) })),
+      } : {}),
     });
   });
 
   router.get('/jobs/:id/thumb', async (req, res) => {
     const job = await ownJob(req, req.params.id);
+    if (job && job.images && job.images.length) {
+      try {
+        const { type, body } = await imageThumb(job, job.images[0]);
+        res.setHeader('Content-Type', type);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        return res.send(body);
+      } catch (_) {
+        return res.sendStatus(502);
+      }
+    }
     if (!job || !job.thumbnail) return res.sendStatus(404);
     try {
       job.thumb = job.thumb || fetchFirstThumb(job.thumbnail);
@@ -809,10 +953,67 @@ function createDownloadRouter(workDir, {
     }
   });
 
+  // One picture of an Images job: ?thumb=1 for the small preview the page
+  // shows, else the original file as a download.
+  router.get('/jobs/:id/image/:n', async (req, res) => {
+    const job = await ownJob(req, req.params.id);
+    if (!job) return res.status(404).json({ error: 'Expired: the server no longer has this download', expired: true });
+    const img = job.state === 'ready' && job.images && job.images.find((i) => String(i.n) === req.params.n);
+    if (!img) return res.status(404).json({ error: 'No such image' });
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.query.thumb) {
+      try {
+        const { type, body } = await imageThumb(job, img);
+        res.setHeader('Content-Type', type);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        return res.send(body);
+      } catch (_) {
+        return res.sendStatus(502);
+      }
+    }
+    sendImages(res, job, [img]);
+  });
+
+  // Send pictures of an Images job: one as itself, several as a ZIP.
+  const sendImages = async (res, job, picked) => {
+    try {
+      if (picked.length === 1) {
+        const img = picked[0];
+        return await sendFile(res, img.file, 'images', imageName(job, img), (finished, filename, size) => {
+          if (finished) { job.sent++; log.ok('download', `${tag(job)} sent ${filename} (${log.size(size)}) to the browser`); }
+        });
+      }
+      const files = await Promise.all(picked.map(async (img) => ({ name: imageName(job, img), data: await fs.readFile(img.file) })));
+      const { parts, size } = images.zipParts(files);
+      const filename = `${niceFilename(job.name, '') || `${job.platform}-images`}${picked.length < job.images.length ? ` (${picked.length} of ${job.images.length})` : ''}.zip`;
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', size);
+      res.setHeader('Content-Disposition', disposition(filename));
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+      res.on('finish', () => { job.sent++; log.ok('download', `${tag(job)} sent ${filename} (${picked.length} images, ${log.size(size)}) to the browser`); });
+      for (const p of parts) {
+        if (!res.write(p)) await new Promise((ok) => { res.once('drain', ok); res.once('close', ok); });
+        if (res.destroyed) return;
+      }
+      res.end();
+    } catch (e) {
+      log.fail('download', `${tag(job)} could not send the images: ${e.message}`);
+      if (!res.headersSent) res.status(500).json({ error: e.message });
+      else res.destroy();
+    }
+  };
+
   router.get('/jobs/:id/file', async (req, res) => {
     const job = await ownJob(req, req.params.id);
     if (!job) return res.status(404).json({ error: 'Expired: the server no longer has this download', expired: true });
     if (job.state !== 'ready') return res.status(409).json({ error: job.error || 'Not ready yet' });
+    if (job.images) {
+      // ?pick=1,3,4 picks images by number; none given means all of them.
+      const want = new Set(String(req.query.pick || '').split(',').map((s) => s.trim()).filter(Boolean));
+      const picked = want.size ? job.images.filter((i) => want.has(String(i.n))) : job.images;
+      if (!picked.length) return res.status(400).json({ error: 'Pick at least one image' });
+      return sendImages(res, job, picked);
+    }
     try {
       // The file stays after it's sent, so a reloaded page can fetch it again
       // until it expires (or the user removes the row).
@@ -896,6 +1097,7 @@ function createDownloadRouter(workDir, {
   // this; the app uses the job endpoints above for progress.
   router.post('/:platform', express.json({ limit: '4kb' }), async (req, res) => {
     const r = checkRequest(req, res);
+    if (r && r.mode === 'images') return res.status(400).json({ error: 'Images need the job API (POST /:platform/jobs)' });
     if (!r || !(await allowed(req, res))) return;
     req.quota.refundUnlessSent(res);
     const { platform, url, mode } = r;
@@ -926,4 +1128,4 @@ function createDownloadRouter(workDir, {
   return router;
 }
 
-module.exports = { createDownloadRouter, displayName, niceFilename, disposition, download, extractAudio, parseUrl, PLATFORMS, stderrSummary, dirSize, thumbCandidates };
+module.exports = { createDownloadRouter, displayName, niceFilename, disposition, download, downloadImages, extractAudio, parseUrl, PLATFORMS, stderrSummary, dirSize, thumbCandidates };

@@ -13,6 +13,24 @@ export interface Job<I = unknown> {
   /** Thumbnail image URL (a photo, or one frame of a video) */
   preview?: string;
   result?: { url: string; filename: string };
+  /** The pictures of a post (Images rows), kept on the server under base. */
+  gallery?: Gallery;
+}
+
+export interface GalleryImage {
+  /** 1-based number on the server */
+  n: number;
+  size: number;
+  width: number | null;
+  height: number | null;
+  ext: string;
+  filename: string;
+}
+
+export interface Gallery {
+  /** The job's URL on the server: base/image/n, base/file?pick=… */
+  base: string;
+  images: GalleryImage[];
 }
 
 export type Update = (patch: Partial<Job>) => void;

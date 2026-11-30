@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
-import { useJobs, type Job, type Runner } from '../lib/jobs';
+import { useJobs, type GalleryImage, type Job, type Runner } from '../lib/jobs';
 import { apiUrl, formatSize, getBlob, RequestError, requestJson } from '../lib/request';
 import { gateError, preflight, refreshAccount, useAccountState } from '../lib/account';
 import { load, save, useStored } from '../lib/storage';
@@ -8,7 +8,7 @@ import { IconClose } from './Icons';
 import DownloadList, { type Post } from './DownloadList';
 import { videoFrame } from '../lib/thumb';
 
-export type Mode = 'video' | 'audio';
+export type Mode = 'video' | 'audio' | 'images';
 export interface Input {
   url: string;
   mode: Mode;
@@ -42,6 +42,8 @@ interface JobStatus {
   size?: number | null;
   /** When the server deletes the job (ms since epoch) */
   expiresAt?: number | null;
+  /** Images jobs: the pictures the server fetched */
+  images?: GalleryImage[];
 }
 
 /** A row from the account's history on the server (GET /api/download/history/:platform). */
@@ -94,7 +96,7 @@ const loadImage = (src: string) =>
 
 const shortUrl = (u: string) => u.replace(/^https?:\/\/(www\.|m\.)?/, '');
 const NOT_SUPPORTED = 'Not a YouTube, X, Instagram or TikTok link';
-const ext = (mode: Mode) => (mode === 'audio' ? 'm4a' : 'mp4');
+const ext = (mode: Mode) => (mode === 'audio' ? 'm4a' : mode === 'images' ? 'zip' : 'mp4');
 
 /** Save a finished file. Spaced out, since browsers drop clicks that come too fast. */
 let nextSave = 0;
@@ -254,12 +256,30 @@ export default function DownloadTool({ tool }: { tool: ToolInfo }) {
         throw new Error(s.error || 'Download failed');
       }
       if (s.state === 'ready') break;
-      if (s.step === 'extract') update({ message: 'Extracting the audio on the server', progress: s.progress });
+      if (job.input.mode === 'images') update({ message: s.progress != null ? 'Fetching the images on the server' : 'Reading the post on the server…', progress: s.progress });
+      else if (s.step === 'extract') update({ message: 'Extracting the audio on the server', progress: s.progress });
       else if (s.state === 'processing') update({ message: 'Processing on the server', progress: null });
       else if (s.progress != null) update({ message: 'Downloading on the server', progress: s.progress });
       else update({ message: 'Fetching on the server…', progress: null });
       first = false;
       await sleep(700, signal);
+    }
+
+    if (job.input.mode === 'images') {
+      // Pictures stay on the server: the row shows them and saves the ones
+      // picked, straight from there (one file, or a ZIP of several).
+      await thumb;
+      const list = s.images ?? [];
+      if (s.expiresAt) expiry.current.set(job.id, s.expiresAt);
+      const count = list.length === 1 ? '1 image' : `${list.length} images`;
+      update({
+        status: 'done',
+        progress: 1,
+        message: `${count}${s.size ? ` · ${formatSize(s.size)}` : ''}${s.expiresAt ? ` · on the server until ${clock(s.expiresAt)}` : ''}`,
+        result: { url: apiUrl(`${base}/file`), filename: s.filename ?? `${platform}.${list.length === 1 ? list[0].ext : 'zip'}` },
+        gallery: { base: apiUrl(base), images: list },
+      });
+      return;
     }
 
     const kind = job.input.mode === 'audio' ? 'Audio' : 'Video';
@@ -542,22 +562,24 @@ export default function DownloadTool({ tool }: { tool: ToolInfo }) {
     focusNext.current = 0;
   };
 
-  const noun = mode === 'audio' ? 'audio' : urls.length > 1 ? 'videos' : 'video';
+  const noun = mode === 'audio' ? 'audio' : mode === 'images' ? 'images' : urls.length > 1 ? 'videos' : 'video';
 
   return (
     <>
       <div className="options format-row">
         <div className="segmented format" role="radiogroup" aria-label="What to download">
-          {(['video', 'audio'] as const).map((m) => (
+          {(['video', 'audio', 'images'] as const).map((m) => (
             <button key={m} type="button" role="radio" aria-checked={mode === m} onClick={() => setMode(m)}>
-              {m === 'video' ? <IconFilm /> : <IconNote />}
-              {m === 'video' ? 'Video' : 'Audio'}
-              <small>{m === 'video' ? 'MP4' : 'M4A'}</small>
+              {m === 'video' ? <IconFilm /> : m === 'audio' ? <IconNote /> : <IconPhotos />}
+              {m === 'video' ? 'Video' : m === 'audio' ? 'Audio' : 'Images'}
+              <small>{m === 'video' ? 'MP4' : m === 'audio' ? 'M4A' : 'JPG'}</small>
             </button>
           ))}
         </div>
         <small className="options-note">
-          Public videos only. Switching format fetches nothing until you download.
+          {mode === 'images'
+            ? 'Public posts only. You pick which pictures to save once they’re fetched.'
+            : 'Public videos only. Switching format fetches nothing until you download.'}
         </small>
       </div>
 
@@ -621,6 +643,14 @@ const IconFilm = () => (
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <rect x="3" y="5" width="18" height="14" rx="3" />
     <path d="m10 9.5 4.5 2.5-4.5 2.5z" fill="currentColor" />
+  </svg>
+);
+
+const IconPhotos = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="3" y="4" width="18" height="16" rx="3" />
+    <circle cx="9" cy="10" r="1.8" fill="currentColor" stroke="none" />
+    <path d="m4 18 5.5-5 4 3.5 2.5-2 4 3.5" />
   </svg>
 );
 

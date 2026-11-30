@@ -15,7 +15,7 @@
 //     POST /api/download/:platform/jobs   a valid link for that platform, and
 //     POST /api/download/:platform          Pro or a free download left + one
 //     POST /api/tiktok                      of today's free trials
-//     /api/download/jobs/:id[/thumb|/file]  Pro, or the free account's own
+//     /api/download/jobs/:id[/thumb|/file|/image/:n]  Pro, or the free account's own
 //                                           recent trial job
 //     /api/download/history/:platform     Pro, or a free account with a live job
 //
@@ -195,7 +195,7 @@ export function createApp({ env, forward, query, fetchImpl = fetch }) {
     try {
       if (p === '/api/strip') return await strip(request);
       if (p === '/api/tiktok') return await startDownload(request, 'tiktok');
-      let m = p.match(/^\/api\/download\/jobs\/([^/]+)(\/thumb|\/file)?$/);
+      let m = p.match(/^\/api\/download\/jobs\/([^/]+)(\/thumb|\/file|\/image\/\d{1,3})?$/);
       if (m) {
         if (m[2] && !['GET', 'HEAD'].includes(request.method)) return json({ error: 'Method not allowed' }, 405);
         if (!m[2] && !['GET', 'HEAD', 'DELETE'].includes(request.method)) return json({ error: 'Method not allowed' }, 405);
