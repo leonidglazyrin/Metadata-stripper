@@ -17,7 +17,10 @@ Edit only the `"previews"` block in `wrangler.jsonc`; everything above it is
 production and Previews ignore it. `npm test` checks that Previews never name
 the production database, carry no Google/Stripe/token settings, and that
 production has no `NODE_ENV`, `PAYWALL` or `LOCAL_UNLIMITED`. When you add a
-file to `migrations/`, run `npm run db:preview:migrate` too.
+file to `migrations/`, nothing else is needed: Workers Builds applies it to
+`sharona-preview` before building a Preview, and to production when `main`
+deploys (`scripts/migrate-on-build.mjs`). `npm run db:preview:migrate` still
+does it by hand.
 
 ## What a Preview gets
 
