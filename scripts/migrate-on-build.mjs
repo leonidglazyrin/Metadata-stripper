@@ -26,7 +26,11 @@ const args = production
   : ['wrangler', 'd1', 'migrations', 'apply', 'sharona-preview', '--remote', '--config', 'wrangler.preview-migrations.jsonc'];
 
 console.log(`[migrate] branch ${branch || '(unknown)'}: applying migrations/ to ${production ? 'sharona (production)' : 'sharona-preview'}`);
-const r = spawnSync('npx', args, { encoding: 'utf8', env: { ...env, CI: 'true' }, maxBuffer: 16 * 1024 * 1024 });
+// Workers Builds sets WRANGLER_CI_* so wrangler checks that the config's
+// Worker name matches the connected Worker. The preview migrations config
+// isn't a Worker (different name), so those checks must not apply here.
+const childEnv = Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith('WRANGLER_CI_')));
+const r = spawnSync('npx', args, { encoding: 'utf8', env: { ...childEnv, CI: 'true' }, maxBuffer: 16 * 1024 * 1024 });
 const out = `${r.stdout || ''}${r.stderr || ''}`;
 process.stdout.write(out);
 if (r.status === 0) process.exit(0);
