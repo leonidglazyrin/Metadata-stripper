@@ -18,7 +18,7 @@
   // dist/ is built before every deploy (and `wrangler dev`). On Workers
   // Builds, migrations/ is applied first: main → sharona, other branches →
   // sharona-preview (scripts/migrate-on-build.mjs; does nothing locally).
-  "build": { "command": "node scripts/migrate-on-build.mjs && npm run build" },
+  "build": { "command": "npm run build" },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
