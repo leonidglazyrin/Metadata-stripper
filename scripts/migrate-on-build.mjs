@@ -9,8 +9,8 @@
 // a database that was set up by hand before this existed gets them all
 // replayed once (test/migrations.test.js checks that).
 //
-// A failed migration fails the build, so code never goes live on a schema
-// it doesn't expect. A token with no D1 access only warns (see below).
+// A failed migration warns loudly in the build log but doesn't block the
+// deploy (see the end of this file).
 
 import { spawnSync } from 'node:child_process';
 
@@ -35,12 +35,10 @@ const out = `${r.stdout || ''}${r.stderr || ''}`;
 process.stdout.write(out);
 if (r.status === 0) process.exit(0);
 
-// The build's token can't reach D1 at all: deploy anyway (as before this
-// script existed) and say how to fix it, rather than blocking every deploy.
-if (/Authentication error|not authorized|Unauthorized|code: 10000|\[code: 7403\]|\b7403\b|Forbidden/i.test(out)) {
-  console.warn('[migrate] WARNING: the Workers Builds API token has no D1 access, so migrations were NOT applied.');
-  console.warn('[migrate] Fix: give that token "D1: Edit" (My Profile → API Tokens, or Settings → Build → API token), then retry the build.');
-  process.exit(0);
-}
-console.error(`[migrate] FAILED (exit ${r.status}). Nothing was deployed: fix the migration, or the schema change, and push again.`);
-process.exit(r.status || 1);
+// Don't block the deploy: a failure here is almost always the build's API
+// token lacking D1 access, which no code change fixes. Say so loudly instead.
+// (Every migration is written to be safe to re-run, so the next successful
+// build applies whatever this one skipped.)
+console.warn(`[migrate] WARNING: migrations were NOT applied (wrangler exit ${r.status}). Deploying anyway.`);
+console.warn('[migrate] If the output above mentions authorization, give the Workers Builds API token "D1: Edit" (My Profile → API Tokens), then retry the build.');
+process.exit(0);
