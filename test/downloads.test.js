@@ -159,6 +159,8 @@ test('X links: share junk and the /video/1 suffix are dropped, mirror hosts beco
   const { parseUrl, xVideoIndex } = require('../server/platforms');
   assert.equal(parseUrl('x', 'https://x.com/momsgonebad/status/2126818128923426872/video/1?a=tSoc_wDUM1xkRNdIDEU&s=46'),
     'https://x.com/momsgonebad/status/2126818128923426872');
+  assert.equal(parseUrl('x', 'https://x.com/bopsvids/status/2127991594821239274/video/1?a=NgCRhR4EsJaib90DYBM&s=46'),
+    'https://x.com/bopsvids/status/2127991594821239274');
   assert.equal(parseUrl('x', 'https://fxtwitter.com/some_one/status/123?s=20&t=abc'), 'https://x.com/some_one/status/123');
   assert.equal(parseUrl('x', 'https://mobile.twitter.com/i/web/status/55/'), 'https://x.com/i/web/status/55');
   assert.equal(parseUrl('x', 'https://twitter.com/a/status/9/video/2'), 'https://x.com/a/status/9/video/2');
@@ -195,4 +197,78 @@ echo data > "$2/clip.mp4"
     assert.match(line, /--playlist-items 2/);
     assert.match(line, /-- https:\/\/x\.com\/a\/status\/9$/);
   }
+});
+
+// A stand-in yt-dlp that fails on X post links the way it does when X's
+// logged-out APIs return a post without its media, and "downloads" anything
+// on video.twimg.com.
+async function fakeXYtDlp(t) {
+  const fsp = require('fs/promises');
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'xdl-'));
+  t.after(() => fsp.rm(tmp, { recursive: true, force: true }));
+  const fake = path.join(tmp, 'yt-dlp');
+  const calls = path.join(tmp, 'calls.log');
+  await fsp.writeFile(fake, `#!/bin/sh
+echo "$@" >> "${calls}"
+case "$*" in *video.twimg.com*) ;; *) echo "ERROR: [twitter] 1: No video could be found in this tweet" >&2; exit 1;; esac
+while [ "$1" != "-P" ]; do shift; done
+echo data > "$2/clip.mp4"
+`, { mode: 0o755 });
+  const prev = process.env.YTDLP_PATH;
+  process.env.YTDLP_PATH = fake;
+  t.after(() => { if (prev === undefined) delete process.env.YTDLP_PATH; else process.env.YTDLP_PATH = prev; });
+  const dir = path.join(tmp, 'out');
+  await fsp.mkdir(dir);
+  return { dir, calls: async () => (await fsp.readFile(calls, 'utf8')).trim().split('\n') };
+}
+
+const jsonFetch = (routes) => async (u) => {
+  const hit = Object.keys(routes).find((k) => String(u).includes(k));
+  const body = hit ? routes[hit] : null;
+  return { ok: Boolean(body), status: body ? 200 : 404, json: async () => body };
+};
+
+test('X posts yt-dlp finds no video in fall back to the video file from FxTwitter', async (t) => {
+  const { download } = require('../server/downloaders');
+  const { dir, calls } = await fakeXYtDlp(t);
+  const fetchImpl = jsonFetch({
+    // Syndication knows the post but leaves the media out (sensitive posts).
+    'cdn.syndication.twimg.com': { __typename: 'Tweet', text: 'hi', mediaDetails: [] },
+    'api.fxtwitter.com': { tweet: { text: 'Bops', author: { name: 'Bops' }, media: { videos: [{
+      url: 'https://video.twimg.com/amplify_video/1/vid/avc1/720x1280/low.mp4',
+      thumbnail_url: 'https://pbs.twimg.com/amplify_video_thumb/1/img/a.jpg',
+      variants: [
+        { content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/amplify_video/1/pl/a.m3u8' },
+        { content_type: 'video/mp4', bitrate: 632000, url: 'https://video.twimg.com/amplify_video/1/vid/avc1/320x568/a.mp4' },
+        { content_type: 'video/mp4', bitrate: 2176000, url: 'https://video.twimg.com/amplify_video/1/vid/avc1/720x1280/b.mp4' },
+        { content_type: 'video/mp4', bitrate: 9000000, url: 'https://evil.example.com/b.mp4' },
+      ],
+    }] } } },
+  });
+  const events = [];
+  const file = await download('x', 'https://x.com/bopsvids/status/2127991594821239274', dir, 'video', (e) => events.push(e), undefined, { fetchImpl });
+  assert.equal(path.basename(file), 'clip.mp4');
+  const log = await calls();
+  assert.equal(log.length, 3);
+  assert.match(log[2], /-- https:\/\/video\.twimg\.com\/amplify_video\/1\/vid\/avc1\/720x1280\/b\.mp4$/);
+  assert.ok(events.some((e) => e.type === 'line' && /FxTwitter API/.test(e.line)));
+});
+
+test('X posts with no video anywhere keep the "no video" message', async (t) => {
+  const { download } = require('../server/downloaders');
+  const { dir } = await fakeXYtDlp(t);
+  const fetchImpl = jsonFetch({
+    'cdn.syndication.twimg.com': { __typename: 'Tweet', text: 'just text' },
+    'api.fxtwitter.com': { tweet: { text: 'just text', media: {} } },
+  });
+  await assert.rejects(download('x', 'https://x.com/a/status/9', dir, 'video', () => {}, undefined, { fetchImpl }),
+    /This post has no video to download/);
+});
+
+test('X posts the APIs won\'t show say X withheld the video, not that there is none', async (t) => {
+  const { download } = require('../server/downloaders');
+  const { dir } = await fakeXYtDlp(t);
+  const fetchImpl = jsonFetch({ 'cdn.syndication.twimg.com': { __typename: 'TweetTombstone' } });
+  await assert.rejects(download('x', 'https://x.com/a/status/9', dir, 'video', () => {}, undefined, { fetchImpl }),
+    /X wouldn't share this post's video/);
 });
