@@ -140,8 +140,113 @@ const FILE = 'MSFILE ';
  *   { type: 'progress', progress }              0..1 across all parts
  *   { type: 'processing' }                      merging / remuxing after the download
  */
-async function download(platform, url, dir, mode, onEvent = () => {}, signal) {
+async function download(platform, url, dir, mode, onEvent = () => {}, signal, deps = {}) {
   if (platform !== 'x') return downloadOnce(platform, url, dir, mode, onEvent, signal);
+  try {
+    return await downloadX(url, dir, mode, onEvent, signal);
+  } catch (e) {
+    if (e.aborted || e.final) throw e;
+    // Both of yt-dlp's logged-out routes can answer with the post but not
+    // its media (X does this for posts it marks sensitive, among others),
+    // and yt-dlp then says "No video could be found". Ask the APIs the image
+    // picker uses for the video file itself and download that.
+    let found;
+    try {
+      found = await xVideoFromApis(url, { fetchImpl: deps.fetchImpl || fetch, signal });
+    } catch (e2) {
+      if (signal && signal.aborted) throw e2;
+      e.detail = `${e.detail || e.message}; API fallback: ${e2.message}`;
+      if (/No video could be found/i.test(e.detail || '') && !e2.noMedia) {
+        e.message = 'X wouldn\'t share this post\'s video. It may be deleted, age-restricted or limited to logged-in viewers.';
+      }
+      throw e;
+    }
+    onEvent({ type: 'line', line: `WARNING: [x] yt-dlp found no video (${e.message}); downloading ${found.url} from the ${found.source} API`, stream: 'stderr' });
+    // Show the post's own title and author, not the file name yt-dlp sees.
+    const relay = (ev) => onEvent(ev.type === 'info'
+      ? { ...ev, title: found.title || ev.title, author: found.author || ev.author, thumbnails: found.thumbnail ? [found.thumbnail, ...(ev.thumbnails || [])] : ev.thumbnails }
+      : ev);
+    const video = await downloadOnce('x', found.url, dir, 'video', relay, signal);
+    if (mode !== 'audio') return video;
+    const { file } = await extractAudio(video, dir, () => {}, signal);
+    await fs.rm(video, { force: true });
+    return file;
+  }
+}
+
+// The best mp4 of a post's video, from the syndication API (what embedded
+// posts use) or FxTwitter's public API, which can often serve posts that X's
+// logged-out API returns without media. Only video.twimg.com files are
+// returned, so this can't be turned into a fetch-any-URL proxy.
+const X_VIDEO_HOST = /(^|\.)video\.twimg\.com$/i;
+
+function bestMp4(variants) {
+  return (Array.isArray(variants) ? variants : [])
+    .filter((v) => v && typeof v.url === 'string' && /mp4/i.test(v.content_type || v.type || v.url) && okXVideoUrl(v.url))
+    .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))[0]?.url || null;
+}
+
+function okXVideoUrl(raw) {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' && X_VIDEO_HOST.test(u.hostname);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function xVideoFromApis(url, { fetchImpl, signal }) {
+  const { url: post, index } = xVideoIndex(url);
+  const id = (/\/status(?:es)?\/(\d+)/.exec(post) || [])[1];
+  if (!id) throw new Error('not an X post link');
+  const getJson = async (u) => {
+    const r = await fetchImpl(u, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36', Accept: 'application/json' },
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.json();
+  };
+  const tried = [];
+  let noMedia = 0;
+  // 1. Syndication: mediaDetails of the post, then of the post it quotes.
+  try {
+    const t = await getJson(`https://cdn.syndication.twimg.com/tweet-result?id=${id}&lang=en&token=${images.xToken(id)}`);
+    const media = [t, t.quoted_tweet].flatMap((x) => (x && Array.isArray(x.mediaDetails) ? x.mediaDetails : []))
+      .filter((m) => m && m.type !== 'photo');
+    const pick = bestMp4(media[index - 1]?.video_info?.variants);
+    if (pick) {
+      return { url: pick, source: 'syndication', title: t.text || null, author: t.user?.name || t.user?.screen_name || null, thumbnail: media[index - 1].media_url_https || null };
+    }
+    tried.push(`syndication: ${t.__typename === 'TweetTombstone' ? 'tombstone' : 'no video'}`);
+    if (t.__typename !== 'TweetTombstone') noMedia++;
+  } catch (e) {
+    if (signal && signal.aborted) throw e;
+    tried.push(`syndication: ${e.message}`);
+  }
+  // 2. FxTwitter: tweet.media.videos, then the quoted post's.
+  try {
+    const r = await getJson(`https://api.fxtwitter.com/status/${id}`);
+    const t = r.tweet || {};
+    const videos = [t, t.quote].flatMap((x) => (x && Array.isArray(x.media?.videos) ? x.media.videos : []));
+    const v = videos[index - 1];
+    const pick = v && (bestMp4(v.variants || v.formats) || (okXVideoUrl(v.url) ? v.url : null));
+    if (pick) {
+      return { url: pick, source: 'FxTwitter', title: t.text || null, author: t.author?.name || t.author?.screen_name || null, thumbnail: v.thumbnail_url || null };
+    }
+    tried.push('fxtwitter: no video');
+    if (r.tweet) noMedia++;
+  } catch (e) {
+    if (signal && signal.aborted) throw e;
+    tried.push(`fxtwitter: ${e.message}`);
+  }
+  const err = new Error(tried.join('; '));
+  // Both APIs saw the post and it really has no video.
+  err.noMedia = noMedia === 2;
+  throw err;
+}
+
+async function downloadX(url, dir, mode, onEvent, signal) {
   // X: ask for the post itself and pick the video with --playlist-items (a
   // post with several videos is a playlist; with one, the option is ignored).
   // yt-dlp's /video/<n> link path needs the full media list from X's API and
@@ -149,7 +254,7 @@ async function download(platform, url, dir, mode, onEvent = () => {}, signal) {
   const { url: post, index } = xVideoIndex(url);
   const extra = ['--playlist-items', String(index)];
   try {
-    return await downloadOnce(platform, post, dir, mode, onEvent, signal, extra);
+    return await downloadOnce('x', post, dir, mode, onEvent, signal, extra);
   } catch (e) {
     if (e.aborted || e.final) throw e;
     // X's GraphQL API often answers logged-out requests with an empty or
@@ -157,7 +262,7 @@ async function download(platform, url, dir, mode, onEvent = () => {}, signal) {
     // usually still has the video, so try that before giving up.
     onEvent({ type: 'line', line: `WARNING: [x] GraphQL attempt failed (${e.message}); retrying via the syndication API`, stream: 'stderr' });
     try {
-      return await downloadOnce(platform, post, dir, mode, onEvent, signal,
+      return await downloadOnce('x', post, dir, mode, onEvent, signal,
         [...extra, '--extractor-args', 'twitter:api=syndication']);
     } catch (e2) {
       if (e2.aborted) throw e2;
@@ -1128,4 +1233,4 @@ function createDownloadRouter(workDir, {
   return router;
 }
 
-module.exports = { createDownloadRouter, displayName, niceFilename, disposition, download, downloadImages, extractAudio, parseUrl, PLATFORMS, stderrSummary, dirSize, thumbCandidates };
+module.exports = { createDownloadRouter, displayName, niceFilename, disposition, download, xVideoFromApis, downloadImages, extractAudio, parseUrl, PLATFORMS, stderrSummary, dirSize, thumbCandidates };
